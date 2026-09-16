@@ -256,6 +256,64 @@ struct put_memrd32_resp {
 	u8 crc;
 } __attribute__((__packed__));
 
+/*
+ * MMBI (Mailbox over eSPI SHM) layout, per the 4KB SHM window mapped at
+ * MMBI_BASE (configured via Super I/O SHAW1BA in do_espi_master_start()):
+ *
+ *   BMC2HOST (2KB): mmbi_config(0x40) + host_rop(0x8) + b2h buffer(0x7b8)
+ *   HOST2BMC (2KB): host_rwp(0x8) + h2b buffer(0x7f8)
+ *
+ *   host_rop (BMC-owned, host reads only):
+ *     word0 [0x40]: bits[19:0] b2h_wp, bit31 b_rdy
+ *     word1 [0x44]: bits[19:0] h2b_rp, bit31 b_rst
+ *   host_rwp (host-owned, host writes; BMC reads):
+ *     word0 [0x800]: bits[19:0] h2b_wp, bit31 h_rdy
+ *     word1 [0x804]: bits[19:0] b2h_rp, bit31 h_rst
+ *
+ * wp/rp are physical ring offsets bounded to [0, buffer_size), wrapping at
+ * the buffer's own size - NOT free-running counters modulo the 20-bit field
+ * width. This was confirmed empirically: the BMC's reported h2b_rp wraps
+ * from a value near MMBI_H2B_SIZE back to a small one after consuming a
+ * message that straddled the end of the ring (a decrease that is only
+ * possible if rp wraps at buffer_size, since a mod-2^20 free-running
+ * counter cannot decrease except after ~1M bytes). The amount of
+ * outstanding data is ((wp + size - rp) % size). Since wp==rp is then
+ * ambiguous between full and empty, one byte of h2b capacity is always
+ * reserved (free_sp computed against size-1) so the host (H2B producer)
+ * never lets wp catch up to rp exactly.
+ *
+ * mmbi message header (4 bytes, written at the start of each message):
+ *   byte[0..2] = len (payload length in bytes, NOT including this header)
+ *   byte[3]    = protocol type (1 = IPMI)
+ */
+#define MMBI_BASE		0x10000000
+#define MMBI_HOST_ROP_ADDR	(MMBI_BASE + 0x40)
+#define MMBI_B2H_BASE_ADDR	(MMBI_BASE + 0x48)
+#define MMBI_B2H_SIZE		0x7b8
+#define MMBI_HOST_RWP_ADDR	(MMBI_BASE + 0x800)
+#define MMBI_H2B_BASE_ADDR	(MMBI_BASE + 0x808)
+#define MMBI_H2B_SIZE		0x7f8
+
+#define MMBI_PTR_MASK		0xFFFFF	/* 20-bit wp/rp register field mask */
+#define MMBI_RDY_BIT		BIT(31)
+#define MMBI_RST_BIT		BIT(31)
+
+#define MMBI_PROTOCOL_IPMI	0x01
+
+/* Max IPMI payload (excludes netfn_lun/seq/cmd) this test command will build */
+#define MMBI_MAX_PAYLOAD	64
+
+/*
+ * Every espi_put_memwr32()/espi_put_memrd32() call already consumes one
+ * ALERT/IO1 edge internally (as a generic per-transaction turnaround ack),
+ * unrelated to the BMC's actual VW_AVAIL SCI raised once it has processed
+ * the mailbox message. mmbi_send_request() issues several such writes, so
+ * the first alert edge caught afterward can be a leftover/spurious ack
+ * (no VW_AVAIL bit set) rather than the real SCI. Retry a bounded number
+ * of times, discarding non-VW wakeups, until VW_AVAIL is actually observed.
+ */
+#define MMBI_SCI_MAX_RETRY	20
+
 struct get_devid_resp {
 	u8 netfn_lun;
 	u8 cmd;
@@ -360,6 +418,16 @@ static u8 io_mode = ESPI_IO_MODE_SINGLE; /* current I/O mode: single/dual/quad *
  * edge-event register on the selected pin.
  */
 static bool use_alert_pin = false;
+
+/*
+ * MMBI host-owned shadow state (host_rwp). These are free-running 20-bit
+ * counters we alone write; only reset in do_espi_master_start() (which
+ * also sets h_rdy=1). host_rop (BMC-owned) is always re-read from HW.
+ */
+static u32 mmbi_h2b_wp;
+static u32 mmbi_b2h_rp;
+static bool mmbi_ready = false;
+static u8 mmbi_resp_buf[MMBI_B2H_SIZE];
 
 void inline espi_port_update(u32 set, u32 clear)
 {
@@ -1908,6 +1976,310 @@ static int espi_put_memrd32(u32 addr, int count, u8 *in)
 	return STATUS_OK;
 }
 
+/*
+ * espi_mem_write_bytes()/espi_mem_read_bytes() - stream an arbitrary-length
+ * byte buffer to/from sequential eSPI memory addresses using the
+ * PUT_MEMWR32_SHORT/PUT_MEMRD32_SHORT transactions, which only support
+ * 1, 2, or 4 byte chunks (3 is not encodable, so it is split into 2+1).
+ */
+static int espi_mem_write_bytes(u32 addr, const u8 *data, int len)
+{
+	u8 resp[MAX_RESP_LEN];
+	int off = 0;
+
+	while (off < len) {
+		int chunk = len - off;
+
+		if (chunk >= 4)
+			chunk = 4;
+		else if (chunk == 3)
+			chunk = 2;
+		if (espi_put_memwr32(addr + off, (u8 *)(data + off), chunk, resp))
+			return STATUS_ERR;
+		off += chunk;
+	}
+	return STATUS_OK;
+}
+
+static int espi_mem_read_bytes(u32 addr, u8 *data, int len)
+{
+	u8 resp[MAX_RESP_LEN];
+	struct put_memrd32_resp *rd = (struct put_memrd32_resp *)resp;
+	int off = 0;
+
+	while (off < len) {
+		int chunk = len - off;
+		int i;
+
+		if (chunk >= 4)
+			chunk = 4;
+		else if (chunk == 3)
+			chunk = 2;
+		if (espi_put_memrd32(addr + off, chunk, resp))
+			return STATUS_ERR;
+		for (i = 0; i < chunk; i++)
+			data[off + i] = (rd->data >> (i * 8)) & 0xFF;
+		off += chunk;
+	}
+	return STATUS_OK;
+}
+
+/*
+ * mmbi_ring_write()/mmbi_ring_read() - copy a buffer to/from a circular
+ * SHM ring at a free-running (wp/rp) offset, splitting the transfer in
+ * two if it wraps past the end of the ring.
+ */
+static int mmbi_ring_write(u32 base, u32 size, u32 wp, const u8 *data, int len)
+{
+	u32 off = wp % size;
+	int first = size - off;
+
+	if (first > len)
+		first = len;
+	if (espi_mem_write_bytes(base + off, data, first))
+		return STATUS_ERR;
+	if (first < len) {
+		if (espi_mem_write_bytes(base, data + first, len - first))
+			return STATUS_ERR;
+	}
+	return STATUS_OK;
+}
+
+static int mmbi_ring_read(u32 base, u32 size, u32 rp, u8 *data, int len)
+{
+	u32 off = rp % size;
+	int first = size - off;
+
+	if (first > len)
+		first = len;
+	if (espi_mem_read_bytes(base + off, data, first))
+		return STATUS_ERR;
+	if (first < len) {
+		if (espi_mem_read_bytes(base, data + first, len - first))
+			return STATUS_ERR;
+	}
+	return STATUS_OK;
+}
+
+/* Read the BMC-owned host_rop pair (b2h_wp, h2b_rp), masked to 20 bits */
+static int mmbi_read_host_rop(u32 *b2h_wp, u32 *h2b_rp)
+{
+	u8 buf[8];
+
+	if (espi_mem_read_bytes(MMBI_HOST_ROP_ADDR, buf, sizeof(buf)))
+		return STATUS_ERR;
+	*b2h_wp = (buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24)) & MMBI_PTR_MASK;
+	*h2b_rp = (buf[4] | (buf[5] << 8) | (buf[6] << 16) | (buf[7] << 24)) & MMBI_PTR_MASK;
+	return STATUS_OK;
+}
+
+/* Write the host-owned host_rwp word0 (h2b_wp, h_rdy) */
+static int mmbi_write_host_rwp_word0(u32 h2b_wp, bool h_rdy)
+{
+	u32 val = (h2b_wp & MMBI_PTR_MASK) | (h_rdy ? MMBI_RDY_BIT : 0);
+	u8 resp[MAX_RESP_LEN];
+
+	return espi_put_memwr32(MMBI_HOST_RWP_ADDR, (u8 *)&val, 4, resp);
+}
+
+/* Write the host-owned host_rwp word1 (b2h_rp, h_rst=0) */
+static int mmbi_write_host_rwp_word1(u32 b2h_rp)
+{
+	u32 val = b2h_rp & MMBI_PTR_MASK;
+	u8 resp[MAX_RESP_LEN];
+
+	return espi_put_memwr32(MMBI_HOST_RWP_ADDR + 4, (u8 *)&val, 4, resp);
+}
+
+/*
+ * mmbi_send_request() - build a mmbi header (len[3B]+protocol[1B]) followed
+ * by "payload", and write it into the H2B ring at the current h2b_wp,
+ * after checking there is enough free space (using BMC's last-reported
+ * h2b_rp from host_rop). Advances the local h2b_wp shadow and updates
+ * host_rwp word0 to notify the BMC.
+ */
+static int mmbi_send_request(u8 protocol, const u8 *payload, int payload_len)
+{
+	u8 hdr[4];
+	u32 b2h_wp_unused, h2b_rp;
+	u32 used, free_sp;
+	u32 total = payload_len + 4;
+
+	if (!mmbi_ready) {
+		printf("mmbi: not initialized, run 'espi start' first\n");
+		return STATUS_ERR;
+	}
+	if (total > MMBI_H2B_SIZE) {
+		printf("mmbi: request too large (%u > %u)\n", total, MMBI_H2B_SIZE);
+		return STATUS_ERR;
+	}
+
+	if (mmbi_read_host_rop(&b2h_wp_unused, &h2b_rp))
+		return STATUS_ERR;
+
+	/*
+	 * h2b_rp/h2b_wp are physical ring offsets bounded to [0, MMBI_H2B_SIZE),
+	 * wrapping at the buffer's own size (confirmed empirically: the BMC's
+	 * reported h2b_rp wraps from near MMBI_H2B_SIZE back to a small value
+	 * after consuming a message that straddles the end of the ring) -
+	 * NOT free-running counters modulo the 20-bit field width. One byte of
+	 * capacity is reserved (free_sp computed against SIZE-1) so that a full
+	 * ring is never represented as wp == rp, which would be indistinguishable
+	 * from empty.
+	 */
+	used = (mmbi_h2b_wp + MMBI_H2B_SIZE - h2b_rp) % MMBI_H2B_SIZE;
+	free_sp = (MMBI_H2B_SIZE - 1) - used;
+	if (free_sp < total) {
+		printf("mmbi: h2b buffer full (need %u, free %u)\n", total, free_sp);
+		return STATUS_ERR;
+	}
+
+	hdr[0] = payload_len & 0xFF;
+	hdr[1] = (payload_len >> 8) & 0xFF;
+	hdr[2] = (payload_len >> 16) & 0xFF;
+	hdr[3] = protocol;
+
+	if (mmbi_ring_write(MMBI_H2B_BASE_ADDR, MMBI_H2B_SIZE, mmbi_h2b_wp, hdr, 4))
+		return STATUS_ERR;
+	if (payload_len &&
+	    mmbi_ring_write(MMBI_H2B_BASE_ADDR, MMBI_H2B_SIZE,
+			     (mmbi_h2b_wp + 4) % MMBI_H2B_SIZE, payload, payload_len))
+		return STATUS_ERR;
+
+	mmbi_h2b_wp = (mmbi_h2b_wp + total) % MMBI_H2B_SIZE;
+	if (mmbi_write_host_rwp_word0(mmbi_h2b_wp, true))
+		return STATUS_ERR;
+
+	return STATUS_OK;
+}
+
+/*
+ * mmbi_recv_response() - read the BMC's current b2h_wp from host_rop,
+ * read and parse the mmbi header at the local b2h_rp, then read the
+ * payload into out_buf. Advances the local b2h_rp shadow and updates
+ * host_rwp word1 to acknowledge consumption.
+ */
+static int mmbi_recv_response(u8 *out_buf, int out_buf_size, int *out_len, u8 *out_protocol)
+{
+	u32 h2b_rp_unused, b2h_wp;
+	u32 avail, payload_len, total;
+	u8 hdr[4];
+
+	if (mmbi_read_host_rop(&b2h_wp, &h2b_rp_unused))
+		return STATUS_ERR;
+
+	/* b2h_wp/b2h_rp are physical ring offsets bounded to [0, MMBI_B2H_SIZE);
+	 * see the matching comment in mmbi_send_request() for why.
+	 */
+	avail = (b2h_wp + MMBI_B2H_SIZE - mmbi_b2h_rp) % MMBI_B2H_SIZE;
+	if (avail < 4) {
+		printf("mmbi: no response header available (avail=%u)\n", avail);
+		return STATUS_ERR;
+	}
+
+	if (mmbi_ring_read(MMBI_B2H_BASE_ADDR, MMBI_B2H_SIZE, mmbi_b2h_rp, hdr, 4))
+		return STATUS_ERR;
+
+	payload_len = hdr[0] | (hdr[1] << 8) | (hdr[2] << 16);
+	if (out_protocol)
+		*out_protocol = hdr[3];
+	total = payload_len + 4;
+
+	if (avail < total) {
+		printf("mmbi: incomplete response (need %u, avail %u)\n", total, avail);
+		return STATUS_ERR;
+	}
+	if ((int)payload_len > out_buf_size) {
+		printf("mmbi: response payload too large for buffer (%u > %d)\n",
+		       payload_len, out_buf_size);
+		return STATUS_ERR;
+	}
+
+	if (payload_len &&
+	    mmbi_ring_read(MMBI_B2H_BASE_ADDR, MMBI_B2H_SIZE,
+			   (mmbi_b2h_rp + 4) % MMBI_B2H_SIZE, out_buf, payload_len))
+		return STATUS_ERR;
+
+	mmbi_b2h_rp = (mmbi_b2h_rp + total) % MMBI_B2H_SIZE;
+	if (mmbi_write_host_rwp_word1(mmbi_b2h_rp))
+		return STATUS_ERR;
+
+	*out_len = payload_len;
+	return STATUS_OK;
+}
+
+/*
+ * do_mmbi_ipmi_once() - send one IPMI request (netfn_lun + seq + cmd + data)
+ * over MMBI, wait for the BMC's SCI (VW_AVAIL alert), then fetch and print
+ * the response. Follows the "single request -> wait SCI -> single response"
+ * model (seq is always 0x00; no pipelining / no seq tracking).
+ */
+static int do_mmbi_ipmi_once(u8 netfn_lun, u8 cmd, const u8 *data, int data_len)
+{
+	u8 req[MMBI_MAX_PAYLOAD + 3];
+	u8 vw_resp[MAX_RESP_LEN];
+	int resp_len = 0;
+	u8 protocol = 0;
+	u16 status;
+	int i;
+
+	if (data_len + 3 > (int)sizeof(req)) {
+		printf("mmbi: payload too large (max %d bytes)\n", MMBI_MAX_PAYLOAD);
+		return STATUS_ERR;
+	}
+	req[0] = netfn_lun;
+	req[1] = 0x00; /* seq, always 0 (no pipelining) */
+	req[2] = cmd;
+	for (i = 0; i < data_len; i++)
+		req[3 + i] = data[i];
+
+	if (mmbi_send_request(MMBI_PROTOCOL_IPMI, req, data_len + 3))
+		return STATUS_ERR;
+
+	printf("mmbi: request sent, waiting for SCI...\n");
+	{
+		int attempt;
+		bool got_vw = false;
+
+		for (attempt = 0; attempt < MMBI_SCI_MAX_RETRY; attempt++) {
+			if (wait_alert_and_dispatch(&status)) {
+				printf("mmbi: timeout waiting for SCI\n");
+				return STATUS_ERR;
+			}
+			if (status & STATUS_VW_AVAIL) {
+				got_vw = true;
+				break;
+			}
+			udelay(100);
+			/*
+			 * Spurious/turnaround alert (e.g. transaction-completion
+			 * ack from one of the SHM writes above) - not the real
+			 * VW SCI yet. Keep waiting for the next edge.
+			 */
+			if (debug)
+				printf("mmbi: alert without VW_AVAIL (status=0x%04x), retrying (%d/%d)\n",
+				       status, attempt + 1, MMBI_SCI_MAX_RETRY);
+		}
+		if (!got_vw) {
+			printf("mmbi: no VW_AVAIL after %d alert(s) (status=0x%04x)\n",
+			       MMBI_SCI_MAX_RETRY, status);
+			return STATUS_ERR;
+		}
+	}
+	/* Consume the pending VW packet (SCI deassert notification) */
+	espi_get_vwire(vw_resp);
+
+	if (mmbi_recv_response(mmbi_resp_buf, sizeof(mmbi_resp_buf), &resp_len, &protocol))
+		return STATUS_ERR;
+
+	printf("mmbi: response protocol=0x%02x len=%d: ", protocol, resp_len);
+	for (i = 0; i < resp_len; i++)
+		printf("%02x ", mmbi_resp_buf[i]);
+	printf("\n");
+
+	return STATUS_OK;
+}
+
 static int espi_put_oob(void)
 {
 	struct put_oob_req req = {0};
@@ -2901,6 +3273,23 @@ static int do_espi_master_start(void)
 	// select bank0, LCR=3(8 bit/1 stop/no parity)
 	espi_iowr8(0x2fb, 0x3);
 #endif
+
+	/*
+	 * Initialize MMBI host-owned pointers (host_rwp) and mark host ready.
+	 * b_rdy (BMC side) is expected to be set by the eSPI slave; h_rdy is
+	 * set here since "espi start" always runs before "espi mmbi_ipmi".
+	 */
+	mmbi_h2b_wp = 0;
+	mmbi_b2h_rp = 0;
+	if (mmbi_write_host_rwp_word0(mmbi_h2b_wp, true))
+		printf("mmbi: failed to set h_rdy\n");
+	else if (mmbi_write_host_rwp_word1(mmbi_b2h_rp))
+		printf("mmbi: failed to init b2h_rp\n");
+	else {
+		mmbi_ready = true;
+		printf("mmbi: host_rwp initialized (h_rdy=1, h2b_wp=0, b2h_rp=0)\n");
+	}
+
 	return 0;
 }
 
@@ -3192,6 +3581,50 @@ static int do_espi_command(struct cmd_tbl *cmdtp, int flag, int argc, char * con
 			return CMD_RET_USAGE;
 		debug = true;
 		espi_put_memwr32(addr, (u8 *)&data, count, resp);
+		debug = false;
+	} else if (!strcmp(argv[1], "shm_mmbi")) {
+		/*
+		 * shm_mmbi <protocol> <cmd> <count>
+		 *   protocol - 1 = IPMI (only supported protocol for now)
+		 *   cmd      - command name; currently only "getdeviceid" is
+		 *              supported (IPMI Get Device ID: netfn_lun=0x18,
+		 *              cmd=0x01, no payload)
+		 *   count    - repeat count (decimal); stops on first failure
+		 * Sends one (or <count>) request(s) over the MMBI SHM mailbox,
+		 * waits for the BMC's SCI, then reads/prints the response.
+		 * Requires "espi start" to have run first.
+		 */
+		u8 netfn_lun, ipmi_cmd;
+		int rep_count, i;
+
+		if (argc < 5)
+			return CMD_RET_USAGE;
+		data = simple_strtoul(argv[2], NULL, 10);
+		rep_count = simple_strtoul(argv[4], NULL, 10);
+
+		if (data != MMBI_PROTOCOL_IPMI) {
+			printf("shm_mmbi: unsupported protocol %u (only 1=IPMI supported)\n",
+			       data);
+			return CMD_RET_USAGE;
+		}
+		if (!strcmp(argv[3], "getdeviceid")) {
+			netfn_lun = 0x18;
+			ipmi_cmd = 0x01;
+		} else {
+			printf("shm_mmbi: unsupported cmd '%s' (only 'getdeviceid' supported)\n",
+			       argv[3]);
+			return CMD_RET_USAGE;
+		}
+
+		debug = true;
+		for (i = 0; i < rep_count; i++) {
+			printf("shm_mmbi: iteration %d/%d\n", i + 1, rep_count);
+			if (do_mmbi_ipmi_once(netfn_lun, ipmi_cmd, NULL, 0)) {
+				printf("shm_mmbi: iteration %d failed, aborting\n", i + 1);
+				rc = CMD_RET_FAILURE;
+				break;
+			}
+		}
 		debug = false;
 	} else if (!strcmp(argv[1], "getpc")) {
 		count = (argc >= 3) ? simple_strtoul(argv[2], NULL, 10) : 1;
@@ -3712,6 +4145,11 @@ U_BOOT_CMD(
 	"       <argument1> - address\n"
 	"       <argument2> - data\n"
 	"       <argument3> - data len (bytes)\n"
+	" shm_mmbi - send request(s) over MMBI SHM mailbox, wait SCI, print response.\n"
+	"       Requires \"espi start\" to have run first (inits host_rwp, sets h_rdy).\n"
+	"       <argument1> - protocol (1 = IPMI, only supported value)\n"
+	"       <argument2> - cmd name (only \"getdeviceid\" supported: netfn_lun=0x18, cmd=0x01)\n"
+	"       <argument3> - repeat count (decimal); stops on first failure\n"
 	" getpc - wait for ALERT, poll PC_AVAIL, then issue GET_PC.\n"
 	"         Used to retrieve completion after a DEFER response.\n"
 	"       <argument1> - data len in bytes: 1, 2, or 4 (default 1)\n"
