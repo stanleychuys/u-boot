@@ -365,6 +365,55 @@ struct get_devid_resp {
 	u8 aux_fw_rev[4];
 } __attribute__((__packed__));
 
+static const char * const ipm_dev_adtl_dev_support[8] = {
+	"Sensor Device",
+	"SDR Repository Device",
+	"SEL Device",
+	"FRU Inventory Device",
+	"IPMB Event Receiver",
+	"IPMB Event Generator",
+	"Bridge",
+	"Chassis Device",
+};
+
+/* Print Get Device ID response in the same format as "ipmitool bmc info" */
+static void print_bmc_info(const struct get_devid_resp *devid, int len)
+{
+	u32 manf_id = devid->manf_id[2] << 16 | devid->manf_id[1] << 8 |
+		      devid->manf_id[0];
+	u16 prod_id = devid->prod_id[1] << 8 | devid->prod_id[0];
+	int i;
+
+	printf("Device ID                 : %u\n", devid->dev_id);
+	printf("Device Revision           : %u\n", devid->dev_rev & 0x0f);
+	printf("Firmware Revision         : %u.%02x\n",
+	       devid->fw_rev1 & 0x7f, devid->fw_rev2);
+	printf("IPMI Version              : %x.%x\n",
+	       devid->ipmi_ver & 0x0f, devid->ipmi_ver >> 4);
+	printf("Manufacturer ID           : %u\n", manf_id);
+	if (manf_id)
+		printf("Manufacturer Name         : Unknown (0x%x)\n", manf_id);
+	else
+		printf("Manufacturer Name         : Unknown\n");
+	printf("Product ID                : %u (0x%02x%02x)\n",
+	       prod_id, devid->prod_id[1], devid->prod_id[0]);
+	printf("Product Name              : Unknown (0x%02x)\n", prod_id);
+	printf("Device Available          : %s\n",
+	       (devid->fw_rev1 & 0x80) ? "no" : "yes");
+	printf("Provides Device SDRs      : %s\n",
+	       (devid->dev_rev & 0x80) ? "yes" : "no");
+	printf("Additional Device Support :\n");
+	for (i = 0; i < ARRAY_SIZE(ipm_dev_adtl_dev_support); i++) {
+		if (devid->dev_support & BIT(i))
+			printf("    %s\n", ipm_dev_adtl_dev_support[i]);
+	}
+	if (len >= (int)sizeof(*devid)) {
+		printf("Aux Firmware Rev Info     :\n");
+		for (i = 0; i < ARRAY_SIZE(devid->aux_fw_rev); i++)
+			printf("    0x%02x\n", devid->aux_fw_rev[i]);
+	}
+}
+
 struct get_selinfo_resp {
 	u8 netfn_lun;
 	u8 cmd;
@@ -2641,12 +2690,8 @@ static int do_mmbi_v1_ipmi_once(u8 netfn_lun, u8 cmd, const u8 *data, int data_l
 
 	if (cmd == 1) {
 		struct get_devid_resp *devid = (struct get_devid_resp *)&mmbi_v1_resp_buf[0];
-		printf("Device ID\t\t: %d\n", devid->dev_id);
-		printf("Device Revision\t\t: %d\n", devid->dev_rev);
-		printf("Firmware Revision\t: %x.%x\n", devid->fw_rev1, devid->fw_rev2);
-		printf("IPMI Version\t\t: %d.%d\n", devid->ipmi_ver&0x0F, devid->ipmi_ver >> 4);
-		printf("Manufacturer ID\t\t: 0x%06x\n", devid->manf_id[2]<<16 | devid->manf_id[1]<<8 | devid->manf_id[0]);
-		printf("Porduct ID\t\t: 0x%04x\n", devid->prod_id[1] << 8 | devid->prod_id[0]);
+
+		print_bmc_info(devid, resp_len);
 	}
 	return STATUS_OK;
 }
@@ -4326,12 +4371,7 @@ static int do_ipmi_bmc_cmd(char *arg)
 		return 0;
 	}
 	if (!strcmp(arg, "info")) {
-		printf("Device ID\t\t: %d\n", devid.dev_id);
-		printf("Device Revision\t\t: %d\n", devid.dev_rev);
-		printf("Firmware Revision\t: %x.%x\n", devid.fw_rev1, devid.fw_rev2);
-		printf("IPMI Version\t\t: %d.%d\n", devid.ipmi_ver&0x0F, devid.ipmi_ver >> 4);
-		printf("Manufacturer ID\t\t: 0x%06x\n", devid.manf_id[2]<<16 | devid.manf_id[1]<<8 | devid.manf_id[0]);
-		printf("Porduct ID\t\t: 0x%04x\n", devid.prod_id[1] << 8 | devid.prod_id[0]);
+		print_bmc_info(&devid, read_len);
 	}
 #if 0
 	else if (!strcmp(arg, "sel")) {
